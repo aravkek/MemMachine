@@ -496,10 +496,6 @@ class IngestionService:
             if m.metadata.id is not None
             and m.metadata.id not in consolidate_resp.keep_memories
         ]
-        await self._semantic_storage.delete_features(
-            [m.metadata.id for m in memories_to_delete if m.metadata.id is not None],
-        )
-
         merged_citations: chain[UUID] = itertools.chain.from_iterable(
             [
                 m.metadata.citations
@@ -513,7 +509,13 @@ class IngestionService:
 
         original_tag = memories[0].tag if memories else None
 
-        async def _add_feature(f: LLMReducedFeature) -> None:
+        async def _embed(f: LLMReducedFeature) -> Sequence[float]:
+            return (await resources.embedder.ingest_embed([f.value]))[0]
+
+        async def _add_feature(
+            f: LLMReducedFeature,
+            value_embedding: Sequence[float],
+        ) -> None:
             tag = original_tag if original_tag is not None else f.tag
             if tag != f.tag:
                 logger.warning(
@@ -522,8 +524,6 @@ class IngestionService:
                     tag,
                     f.tag,
                 )
-
-            value_embedding = (await resources.embedder.ingest_embed([f.value]))[0]
 
             f_id = await self._semantic_storage.add_feature(
                 set_id=set_id,
@@ -536,9 +536,17 @@ class IngestionService:
 
             await self._semantic_storage.add_citations(f_id, citation_ids)
 
+        # Replacements are stored before the originals are deleted, so a failed
+        # embedding or insert leaves the original features in place.
+        merged_features = consolidate_resp.consolidated_memories
+        embeddings = await asyncio.gather(*[_embed(f) for f in merged_features])
         await asyncio.gather(
             *[
-                _add_feature(feature)
-                for feature in consolidate_resp.consolidated_memories
+                _add_feature(feature, embedding)
+                for feature, embedding in zip(merged_features, embeddings, strict=True)
             ],
+        )
+
+        await self._semantic_storage.delete_features(
+            [m.metadata.id for m in memories_to_delete if m.metadata.id is not None],
         )
